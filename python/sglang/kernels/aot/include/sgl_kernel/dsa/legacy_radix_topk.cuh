@@ -52,11 +52,79 @@ select(const float* __restrict__ input, int32_t* __restrict__ output, int row_st
   }
   __syncthreads();
 
-  for (int idx = tx; idx < length; idx += BlockSize) {
-    atomicAdd(&histogram[coarse_key(input[row_start + idx])], 1);
+  const float* __restrict__ row = input + row_start;
+  const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15) == 0;
+  const int vec_len = length >> 2;
+#if !defined(USE_ROCM) && !defined(__HIP_PLATFORM_AMD__)
+  if (aligned16) {
+    const float4* __restrict__ row4 = reinterpret_cast<const float4*>(row);
+    for (int vi = tx; vi < vec_len; vi += BlockSize) {
+      const float4 v = __ldg(row4 + vi);
+      const uint32_t b0 = coarse_key(v.x);
+      const uint32_t b1 = coarse_key(v.y);
+      const uint32_t b2 = coarse_key(v.z);
+      const uint32_t b3 = coarse_key(v.w);
+      if (b0 == b1 && b0 == b2 && b0 == b3) {
+        const uint32_t match = __match_any_sync(__activemask(), b0);
+        if ((tx & 31) == (__ffs(match) - 1)) {
+          atomicAdd(&histogram[b0], 4 * __popc(match));
+        }
+      } else {
+        atomicAdd(&histogram[b0], 1);
+        atomicAdd(&histogram[b1], 1);
+        atomicAdd(&histogram[b2], 1);
+        atomicAdd(&histogram[b3], 1);
+      }
+    }
+    for (int idx = (vec_len << 2) + tx; idx < length; idx += BlockSize) {
+      atomicAdd(&histogram[coarse_key(__ldg(row + idx))], 1);
+    }
+  } else {
+    for (int idx = tx; idx < length; idx += BlockSize) {
+      atomicAdd(&histogram[coarse_key(__ldg(row + idx))], 1);
+    }
   }
+#else
+  for (int idx = tx; idx < length; idx += BlockSize) {
+    atomicAdd(&histogram[coarse_key(row[idx])], 1);
+  }
+#endif
   __syncthreads();
 
+#if !defined(USE_ROCM) && !defined(__HIP_PLATFORM_AMD__)
+  __shared__ int s_warp_tot[16];
+  const auto run_cumsum = [&] {
+    if (tx < kRadix) {
+      const int lane = tx & 31;
+      const int wid = tx >> 5;
+      int val = histogram[tx];
+#pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        const int n = __shfl_down_sync(0xffffffffu, val, off);
+        if (lane + off < 32) val += n;
+      }
+      if (lane == 0) s_warp_tot[wid] = val;
+      histogram[tx] = val;
+    }
+    __syncthreads();
+    if (tx < 8) {
+      int wval = s_warp_tot[tx];
+#pragma unroll
+      for (int off = 1; off < 8; off <<= 1) {
+        const int n = __shfl_down_sync(0xffu, wval, off);
+        if (tx + off < 8) wval += n;
+      }
+      const int next_w = __shfl_down_sync(0xffu, wval, 1);
+      s_warp_tot[tx] = (tx < 7) ? next_w : 0;
+    }
+    __syncthreads();
+    if (tx < kRadix) {
+      histogram[tx] += s_warp_tot[tx >> 5];
+    }
+    if (tx == kRadix) histogram[kRadix] = 0;
+    __syncthreads();
+  };
+#else
   const auto run_cumsum = [&] {
 #pragma unroll 8
     for (int i = 0; i < 8; ++i) {
@@ -70,6 +138,7 @@ select(const float* __restrict__ input, int32_t* __restrict__ output, int row_st
       __syncthreads();
     }
   };
+#endif
 
   run_cumsum();
   if (tx < kRadix && histogram[tx] > topk && histogram[tx + 1] <= topk) {
@@ -162,8 +231,7 @@ select(const float* __restrict__ input, int32_t* __restrict__ output, int row_st
   // The threshold bin fits the stash: original two-stash refinement.
   if (tx < kRadix + 1) histogram[tx] = 0;
   __syncthreads();
-  for (int idx = tx; idx < length; idx += BlockSize) {
-    const float value = input[row_start + idx];
+  const auto process_elem = [&](int idx, float value) {
     const int bin = coarse_key(value);
     if (bin > coarse_threshold) {
       const int pos = atomicAdd(&counter, 1);
@@ -175,7 +243,31 @@ select(const float* __restrict__ input, int32_t* __restrict__ output, int row_st
         atomicAdd(&histogram[(exact_key(value) >> 24) & 0xFFu], 1);
       }
     }
+  };
+#if !defined(USE_ROCM) && !defined(__HIP_PLATFORM_AMD__)
+  if (aligned16) {
+    const float4* __restrict__ row4 = reinterpret_cast<const float4*>(row);
+    for (int vi = tx; vi < vec_len; vi += BlockSize) {
+      const float4 v = __ldg(row4 + vi);
+      const int base = vi << 2;
+      process_elem(base, v.x);
+      process_elem(base + 1, v.y);
+      process_elem(base + 2, v.z);
+      process_elem(base + 3, v.w);
+    }
+    for (int idx = (vec_len << 2) + tx; idx < length; idx += BlockSize) {
+      process_elem(idx, __ldg(row + idx));
+    }
+  } else {
+    for (int idx = tx; idx < length; idx += BlockSize) {
+      process_elem(idx, __ldg(row + idx));
+    }
   }
+#else
+  for (int idx = tx; idx < length; idx += BlockSize) {
+    process_elem(idx, row[idx]);
+  }
+#endif
   __syncthreads();
 
 #pragma unroll 4
