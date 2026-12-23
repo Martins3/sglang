@@ -30,6 +30,9 @@ from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
     qsa_sparse_attention,
 )
+from sglang.srt.layers.attention.qsa.mqa import (
+    prewarm_tilelang_qsa_mqa_prefill_relative,
+)
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
     build_group_ring_slots,
@@ -507,6 +510,46 @@ class QwenSparseAttnBackend(AttentionBackend):
         # (layer_id, k_full, v_full) of the prefill-CP K/V gather prefetch_cp_kv
         # started; that layer's _forward_extend_cp joins it.
         self._cp_kv_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor]] = None
+        if (
+            self.qsa_profile is not None
+            and torch.cuda.is_available()
+            and not is_hip()
+            and not _is_npu
+        ):
+            try:
+                from sglang.kernels.ops.attention.qsa_mqa import (
+                    prewarm_qsa_mqa_jit,
+                )
+                from sglang.srt.mem_cache.qsa_kv_pool import (
+                    resolve_qsa_indexer_dtype,
+                )
+                from sglang.srt.runtime_context import get_model
+
+                scoring_dtype = resolve_qsa_indexer_dtype(
+                    get_model().qsa_indexer_dtype
+                )
+                jit_prewarmed = (
+                    scoring_dtype == torch.float8_e4m3fn
+                    and self.qsa_profile.n_heads == 4
+                    and self.qsa_profile.head_dim == 128
+                    and prewarm_qsa_mqa_jit()
+                )
+                if jit_prewarmed:
+                    logger.info("Prewarmed JIT QSA FP8 MQA decode/prefill kernels.")
+                else:
+                    compiled = prewarm_tilelang_qsa_mqa_prefill_relative(
+                        self.qsa_profile.n_heads,
+                        self.qsa_profile.head_dim,
+                        scoring_dtype,
+                    )
+                    if compiled:
+                        logger.info(
+                            "Prewarmed %d TileLang QSA prefill MQA key-split levels (%s).",
+                            compiled,
+                            scoring_dtype,
+                        )
+            except Exception as exc:
+                logger.warning("QSA MQA prewarm skipped: %s", exc)
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:

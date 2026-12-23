@@ -646,6 +646,43 @@ def torch_qsa_mqa_prefill_relative(
     return gathered.masked_fill_(~valid, -float("inf"))[:, :width]
 
 
+_PREWARMED_PREFILL_RELATIVE_KEYS: set[tuple[int, int, str]] = set()
+
+
+def prewarm_tilelang_qsa_mqa_prefill_relative(
+    heads: int,
+    head_dim: int,
+    scoring_dtype: torch.dtype,
+) -> int:
+    """Compile all key-split specializations of the relative prefill MQA kernel
+    at startup so live long-context extends never stall on TileLang JIT."""
+    if not HAS_TILELANG:
+        return 0
+    dtype_str = _TILELANG_DTYPES.get(scoring_dtype)
+    if dtype_str is None:
+        return 0
+    key = (int(heads), int(head_dim), dtype_str)
+    if key in _PREWARMED_PREFILL_RELATIVE_KEYS:
+        return 0
+    _PREWARMED_PREFILL_RELATIVE_KEYS.add(key)
+    block_q = max(1, 128 // heads)
+    block_n = 64
+    num_stages = _PREFILL_NUM_STAGES
+    compiled = 0
+    for key_splits in _PREFILL_KEY_SPLIT_LEVELS:
+        _tilelang_qsa_mqa_prefill_relative_kernel(
+            heads=heads,
+            head_dim=head_dim,
+            block_n=block_n,
+            block_q=block_q,
+            key_splits=key_splits,
+            num_stages=num_stages,
+            dtype=dtype_str,
+        )
+        compiled += 1
+    return compiled
+
+
 def tilelang_qsa_mqa_prefill_relative(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -879,6 +916,16 @@ def qsa_mqa_prefill_relative(
     score_scale: Optional[float] = None,
 ) -> torch.Tensor:
     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
+    if q.is_cuda and not is_hip():
+        from sglang.kernels.ops.attention.qsa_mqa import (
+            can_use_qsa_mqa_prefill_relative_jit,
+            qsa_mqa_prefill_relative_fp8_jit,
+        )
+
+        if can_use_qsa_mqa_prefill_relative_jit(q, k):
+            return qsa_mqa_prefill_relative_fp8_jit(
+                q, k, row_starts, row_ends, width, score_scale=score_scale
+            )
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill_relative(
             q, k, row_starts, row_ends, width, score_scale
@@ -906,6 +953,24 @@ def qsa_mqa_decode(
         from sgl_kernel_npu.operators.indexer import qsa_mqa_paged
 
         return qsa_mqa_paged(q, k_cache, page_table, context_lens, max_model_len)
+    if q.is_cuda and not is_hip():
+        from sglang.kernels.ops.attention.qsa_mqa import (
+            can_use_qsa_mqa_decode_jit,
+            qsa_mqa_decode_fp8_jit,
+        )
+
+        if can_use_qsa_mqa_decode_jit(q, k_cache, num_query_heads=num_query_heads):
+            _validate_decode_inputs(q, k_cache, page_table, context_lens)
+            return qsa_mqa_decode_fp8_jit(
+                q,
+                k_cache,
+                page_table,
+                context_lens,
+                max_model_len,
+                score_scale=score_scale,
+                min_scored_len=min_scored_len,
+                rows_per_request=rows_per_request,
+            )
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_decode(
             q,
