@@ -1718,6 +1718,9 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_min_tokens = (
+            get_schedule().prefill_decode_interval_min_tokens
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1817,7 +1820,13 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+            min_toks = self.prefill_decode_interval_min_tokens
+            if (
+                min_toks == 0
+                or self.chunked_req is not None
+                or (batch.extend_num_tokens or 0) >= min_toks
+            ):
+                self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
